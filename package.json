@@ -1,0 +1,13 @@
+{
+  "name": "service-usage-dashboard",
+  "version": "1.0.0",
+  "description": "Morning dashboard for eight services: what changed this week and what needs a look.",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
