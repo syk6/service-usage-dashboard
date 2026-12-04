@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service health: this week vs last</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --muted:#5d6670; --line:#e1e5ea; --bad:#b42318; --badbg:#fef3f2; --ok:#067647; --warn:#b54708; --warnbg:#fffaeb; --accent:#175cd3; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:1050px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:28px 0 10px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+  .sub { color:var(--muted); margin:0 0 16px; }
+  .controls { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:18px; }
+  label { font-size:13px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
+  select { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; min-width:150px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .card .big { font-size:28px; font-weight:650; margin:2px 0; }
+  .card .label { color:var(--muted); font-size:13px; }
+  .card .note { font-size:13px; margin-top:2px; }
+  .bad { color:var(--bad); } .good { color:var(--ok); } .neutral { color:var(--muted); }
+  .look { background:var(--warnbg); border:1px solid #fedf89; border-radius:10px; padding:12px 16px; }
+  .look ul { margin:6px 0 0; padding-left:18px; } .look li { margin:3px 0; }
+  .empty { color:var(--ok); }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  th, td { padding:9px 10px; text-align:right; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:first-child, td:first-child { text-align:left; }
+  th { font-size:12px; color:var(--muted); font-weight:600; background:#fafbfc; }
+  tr:last-child td { border-bottom:none; }
+  tbody tr.clickable { cursor:pointer; } tbody tr.clickable:hover { background:#f2f6fd; }
+  tr.flagged td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+  .chip { display:inline-block; font-size:11px; padding:1px 7px; border-radius:99px; background:var(--badbg); color:var(--bad); margin-left:6px; }
+  .chip.traffic { background:var(--warnbg); color:var(--warn); }
+  .scroll { overflow-x:auto; }
+  .detail { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:16px; margin-bottom:12px; }
+  svg text { font-size:10px; fill:var(--muted); }
+  details { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 16px; }
+  summary { cursor:pointer; font-weight:600; }
+  details li { margin:4px 0; font-size:13px; }
+  .tag { font-size:11px; color:var(--muted); text-transform:uppercase; margin-right:6px; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+  @media (max-width:640px) { .hide-sm { display:none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Service health</h1>
+  <p class="sub" id="asof">Loading…</p>
+
+  <div class="controls">
+    <label>Service
+      <select id="service"><option value="">All services</option></select>
+    </label>
+    <label>Compare last
+      <select id="days"><option value="7">7 days</option><option value="14">14 days</option><option value="3">3 days</option></select>
+    </label>
+  </div>
+
+  <section id="cards" class="cards"></section>
+
+  <h2>Look at first</h2>
+  <section id="look" class="look"></section>
+
+  <h2 id="tableTitle">All services</h2>
+  <div class="scroll"><table id="table"></table></div>
+  <p class="hint">Click a service for its daily numbers. Changes compare the last N days with the N days before. Averages per day are used so a missing day does not look like a drop.</p>
+
+  <section id="detail"></section>
+
+  <h2>Data checks</h2>
+  <details id="quality"><summary>Loading…</summary></details>
+</main>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') node.className = v;
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined) node.append(kid);
+  return node;
+};
+const svgEl = (tag, attrs = {}) => {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  return n;
+};
+
+const fmtInt = (n) => Math.round(n).toLocaleString('en-US');
+const fmtPct = (n) => `${n.toFixed(2)}%`;
+const fmtMs = (n) => (n === null || n === undefined ? '—' : `${Math.round(n)} ms`);
+const fmtUsd = (n) => `$${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+// Colours say whether the move is bad for an operations lead. Up is bad for errors, latency, cost.
+function change(value, { badWhenUp = true, suffix = '%', digits = 0 } = {}) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return el('span', { class: 'neutral' }, '—');
+  const arrow = value > 0 ? '▲' : value < 0 ? '▼' : '';
+  const worse = badWhenUp === null ? false : badWhenUp ? value > 0 : value < 0;
+  const better = badWhenUp === null ? false : badWhenUp ? value < 0 : value > 0;
+  // Small moves stay grey so only real changes draw the eye (under 10%, or under 0.1 points for rates).
+  const small = suffix === '%' ? Math.abs(value) < 10 : Math.abs(value) < 0.1;
+  const cls = small ? 'neutral' : worse ? 'bad' : better ? 'good' : 'neutral';
+  return el('span', { class: cls }, `${arrow} ${Math.abs(value).toFixed(digits)}${suffix}`);
+}
+
+let summary = null;
+let selected = '';
+
+function sparkline(values) {
+  const w = 90, h = 24, max = Math.max(...values, 0.0001);
+  const svg = svgEl('svg', { width: w, height: h, viewBox: `0 0 ${w} ${h}` });
+  const pts = values.map((v, i) => `${(i / Math.max(values.length - 1, 1)) * w},${h - 2 - (v / max) * (h - 4)}`).join(' ');
+  svg.append(svgEl('polyline', { points: pts, fill: 'none', stroke: '#175cd3', 'stroke-width': 1.5 }));
+  return svg;
+}
+
+function renderCards(s) {
+  const t = s.totals;
+  const attention = el('div', { class: 'card' },
+    el('div', { class: 'label' }, 'Services needing a look'),
+    el('div', { class: `big ${t.attention ? 'bad' : 'good'}` }, `${t.attention} of ${t.serviceCount}`),
+    el('div', { class: 'note neutral' }, t.attention ? 'Flagged for errors, latency, cost or a traffic drop' : 'Nothing moved past the thresholds'));
+  const errors = el('div', { class: 'card' },
+    el('div', { class: 'label' }, 'Error rate, all services'),
+    el('div', { class: 'big' }, fmtPct(t.current.errorRate)),
+    el('div', { class: 'note' }, `was ${fmtPct(t.previous.errorRate)} · `, change(t.change.errorRateChangePts, { suffix: ' pts', digits: 2 })));
+  const cost = el('div', { class: 'card' },
+    el('div', { class: 'label' }, `Cost, last ${s.windowDays} days`),
+    el('div', { class: 'big' }, fmtUsd(t.current.cost)),
+    el('div', { class: 'note' }, `was ${fmtUsd(t.previous.cost)} · `, change(t.change.costChangePct)));
+  $('cards').replaceChildren(attention, errors, cost);
+}
+
+function renderLook(s) {
+  const box = $('look');
+  if (!s.insights.length) return box.replaceChildren(el('span', { class: 'empty' }, 'Nothing stands out this period.'));
+  box.replaceChildren(el('div', {}, 'These services moved the most:'), el('ul', {}, s.insights.map((i) => el('li', {}, i))));
+}
+
+function renderTable(s) {
+  const rows = s.services.filter((x) => !selected || x.name === selected);
+  const head = el('thead', {}, el('tr', {},
+    el('th', {}, 'Service'), el('th', {}, 'Requests / day'), el('th', {}, 'Error rate'), el('th', {}, 'p95 latency'),
+    el('th', { class: 'hide-sm' }, 'Cost / day'), el('th', { class: 'hide-sm' }, '30-day errors')));
+  const body = el('tbody', {}, rows.map((x) => {
+    const c = x.current, d = x.change;
+    const chips = x.flags.map((f) => el('span', { class: `chip ${f.kind}`, title: f.text }, f.kind));
+    return el('tr', { class: `clickable ${x.score ? 'flagged' : ''}`, onclick: () => choose(x.name) },
+      el('td', {}, x.name, chips),
+      el('td', {}, fmtInt(c.requestsPerDay), ' ', change(d.requestsChangePct, { badWhenUp: null })),
+      el('td', {}, fmtPct(c.errorRate), ' ', change(d.errorRateChangePts, { suffix: ' pts', digits: 2 })),
+      el('td', {}, fmtMs(c.p95), ' ', change(d.p95ChangePct)),
+      el('td', { class: 'hide-sm' }, fmtUsd(c.costPerDay), ' ', change(d.costChangePct)),
+      el('td', { class: 'hide-sm' }, sparkline(x.spark)));
+  }));
+  $('table').replaceChildren(head, body);
+  $('tableTitle').textContent = selected ? selected : 'All services';
+}
+
+function lineChart(values, labels, color, title) {
+  const w = 420, h = 130, pad = 28;
+  const max = Math.max(...values, 0.0001);
+  const svg = svgEl('svg', { viewBox: `0 0 ${w} ${h}`, width: '100%', role: 'img', 'aria-label': title });
+  svg.append(svgEl('line', { x1: pad, y1: h - pad, x2: w - 6, y2: h - pad, stroke: '#e1e5ea' }));
+  const pts = values.map((v, i) => [pad + (i / Math.max(values.length - 1, 1)) * (w - pad - 8), h - pad - (v / max) * (h - pad - 12)]);
+  svg.append(svgEl('polyline', { points: pts.map((p) => p.join(',')).join(' '), fill: 'none', stroke: color, 'stroke-width': 2 }));
+  const t1 = svgEl('text', { x: pad, y: h - 10 }); t1.textContent = labels[0];
+  const t2 = svgEl('text', { x: w - 6, y: h - 10, 'text-anchor': 'end' }); t2.textContent = labels[labels.length - 1];
+  const t3 = svgEl('text', { x: 2, y: 12 }); t3.textContent = Number(max.toFixed(2)).toLocaleString();
+  svg.append(t1, t2, t3);
+  return el('div', {}, el('div', { class: 'label neutral' }, title), svg);
+}
+
+async function renderDetail() {
+  const box = $('detail');
+  if (!selected) return box.replaceChildren();
+  const res = await fetch(`/api/services/${encodeURIComponent(selected)}`);
+  const data = await res.json();
+  const days = data.daily;
+  const table = el('table', {}, el('thead', {}, el('tr', {}, ['Date', 'Requests', 'Errors', 'Error rate', 'p95', 'Cost'].map((h) => el('th', {}, h)))),
+    el('tbody', {}, [...days].reverse().map((d) => el('tr', {},
+      el('td', {}, d.date), el('td', {}, fmtInt(d.requests)), el('td', {}, fmtInt(d.errors)), el('td', {}, fmtPct(d.errorRate)),
+      el('td', {}, fmtMs(d.p95)), el('td', {}, d.cost ? `$${d.cost.toFixed(2)}` : '—')))));
+  box.replaceChildren(el('h2', {}, `${selected} · daily detail (${data.region})`),
+    el('div', { class: 'detail' },
+      el('div', { class: 'charts' },
+        lineChart(days.map((d) => d.errorRate), days.map((d) => d.date.slice(5)), '#b42318', 'Error rate (%) by day'),
+        lineChart(days.map((d) => d.requests), days.map((d) => d.date.slice(5)), '#175cd3', 'Requests by day')),
+      el('div', { class: 'scroll' }, table)));
+}
+
+function renderQuality(s) {
+  const q = s.dataQuality;
+  const box = $('quality');
+  const byType = {};
+  q.issues.forEach((i) => (byType[i.type] = byType[i.type] || []).push(i));
+  box.replaceChildren(el('summary', {}, `${q.issues.length} things fixed or flagged · ${q.rowsRead} rows read, ${q.rowsUsed} used`),
+    el('ul', {}, q.issues.map((i) => el('li', {}, el('span', { class: 'tag' }, i.type), i.message))));
+}
+
+function choose(name) {
+  selected = name;
+  $('service').value = name;
+  renderTable(summary);
+  renderDetail();
+  if (name) $('table').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function load() {
+  const days = $('days').value;
+  summary = await (await fetch(`/api/summary?days=${days}`)).json();
+  const sel = $('service');
+  if (sel.options.length === 1) summary.services.map((x) => x.name).sort().forEach((n) => sel.append(el('option', { value: n }, n)));
+  $('asof').textContent = `Data to ${summary.asOf}. Comparing ${summary.window.from} → ${summary.window.to} with ${summary.previousWindow.from} → ${summary.previousWindow.to}.`;
+  renderCards(summary); renderLook(summary); renderTable(summary); renderQuality(summary); renderDetail();
+}
+
+$('service').addEventListener('change', (e) => choose(e.target.value));
+$('days').addEventListener('change', load);
+load().catch((err) => { $('asof').textContent = `Could not load data: ${err.message}`; });
+</script>
+</body>
+</html>
